@@ -617,6 +617,7 @@ def segments_coqui_tts(
         "hu",
         "ko",
         "ja",
+        "hi",  # Hindi - supported by XTTS v2
     ]
     if TRANSLATE_AUDIO_TO not in supported_lang_coqui:
         raise TTS_OperationError(

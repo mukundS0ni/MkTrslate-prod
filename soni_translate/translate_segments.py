@@ -9,6 +9,7 @@ import json
 import time
 
 TRANSLATION_PROCESS_OPTIONS = [
+    "local_qwen",  # NEW: Local Qwen2.5-1.5B with context-aware translation
     "google_translator_batch",
     "google_translator",
     "gpt-3.5-turbo-0125_batch",

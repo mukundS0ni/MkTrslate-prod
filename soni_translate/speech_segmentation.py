@@ -228,9 +228,15 @@ def transcribe_speech(
         asr_model = model_dir
         logger.info(f"ASR Model: {str(model_dir)}")
 
+    # WhisperX uses ctranslate2 which doesn't support MPS, fallback to CPU
+    whisper_device = os.environ.get("SONITR_DEVICE")
+    if whisper_device == "mps":
+        whisper_device = "cpu"
+        logger.info("WhisperX: Using CPU (ctranslate2 doesn't support MPS)")
+    
     model = whisperx.load_model(
         asr_model,
-        os.environ.get("SONITR_DEVICE"),
+        whisper_device,
         compute_type=compute_type,
         language=SOURCE_LANGUAGE,
         asr_options=asr_options,
@@ -301,9 +307,14 @@ def align_speech(audio, result):
         )
         return result
 
+    # Fallback to CPU for MPS (whisperx doesn't fully support MPS)
+    align_device = os.environ.get("SONITR_DEVICE")
+    if align_device == "mps":
+        align_device = "cpu"
+    
     model_a, metadata = whisperx.load_align_model(
         language_code=result["language"],
-        device=os.environ.get("SONITR_DEVICE"),
+        device=align_device,
         model_name=None
         if result["language"] in DAMHF.keys()
         else EXTRA_ALIGN[result["language"]],
@@ -313,7 +324,7 @@ def align_speech(audio, result):
         model_a,
         metadata,
         audio,
-        os.environ.get("SONITR_DEVICE"),
+        align_device,
         return_char_alignments=True,
         print_progress=False,
     )
@@ -388,11 +399,15 @@ def diarize_speech(
 
     if max(min_speakers, max_speakers) > 1 and model_name:
         try:
-
+            # Fallback to CPU for MPS
+            diarize_device = os.environ.get("SONITR_DEVICE")
+            if diarize_device == "mps":
+                diarize_device = "cpu"
+            
             diarize_model = whisperx.DiarizationPipeline(
                 model_name=model_name,
                 use_auth_token=YOUR_HF_TOKEN,
-                device=os.environ.get("SONITR_DEVICE"),
+                device=diarize_device,
             )
 
         except Exception as error:

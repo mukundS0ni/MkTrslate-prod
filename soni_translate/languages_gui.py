@@ -86,7 +86,7 @@ language_data = {
         "sl_info": "This is the original language of the video",
         "tat_label": "Translate audio to",
         "tat_info": "Select the target language and also make sure to choose the corresponding TTS for that language.",
-        "num_speakers": "Select how many people are speaking in the video.",
+        "num_speakers": "Select how many people are speaking. Set to 0 for AUTO-DETECT with VAD! 🎤",
         "min_sk": "Min speakers",
         "max_sk": "Max speakers",
         "tts_select": "Select the voice you want for each speaker.",

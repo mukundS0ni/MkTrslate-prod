@@ -21,6 +21,17 @@ from soni_translate.translate_segments import (
     TRANSLATION_PROCESS_OPTIONS,
     DOCS_TRANSLATION_PROCESS_OPTIONS
 )
+# NEW: Optimization modules for macOS
+from soni_translate.vad_speaker_detection import (
+    vad_speaker_detection,
+    create_speaker_voice_samples
+)
+from soni_translate.local_llm_translation import translate_with_qwen
+from soni_translate.context_manager import (
+    TranslationContext,
+    VideoType,
+    detect_video_type_simple
+)
 from soni_translate.preprocessor import (
     audio_video_preprocessor,
     audio_preprocessor,
@@ -274,9 +285,14 @@ class SoniTranslate(SoniTrCache):
         if cpu_mode:
             os.environ["SONITR_DEVICE"] = "cpu"
         else:
-            os.environ["SONITR_DEVICE"] = (
-                "cuda" if torch.cuda.is_available() else "cpu"
-            )
+            # Check for GPU: CUDA (NVIDIA) -> MPS (Apple Silicon) -> CPU
+            if torch.cuda.is_available():
+                os.environ["SONITR_DEVICE"] = "cuda"
+            elif torch.backends.mps.is_available():
+                os.environ["SONITR_DEVICE"] = "mps"
+                logger.info("Using MPS (Apple Silicon) acceleration")
+            else:
+                os.environ["SONITR_DEVICE"] = "cpu"
 
         self.device = os.environ.get("SONITR_DEVICE")
         self.result_diarize = None
@@ -382,7 +398,7 @@ class SoniTranslate(SoniTrCache):
         directory_input="",
         YOUR_HF_TOKEN="",
         preview=False,
-        transcriber_model="large-v3",
+        transcriber_model="medium",  # Changed from large-v3 for speed
         batch_size=4,
         compute_type="auto",
         origin_language="Automatic detection",
@@ -777,17 +793,31 @@ class SoniTranslate(SoniTrCache):
             ], {
                 "result": self.result
             }):
-                prog_disp("Diarizing...", 0.60, is_gui, progress=progress)
-                diarize_model_select = diarization_models[diarization_model]
-                self.result_diarize = diarize_speech(
-                    base_audio_wav if not self.vocals else self.vocals,
-                    self.result,
-                    min_speakers,
-                    max_speakers,
-                    YOUR_HF_TOKEN,
-                    diarize_model_select,
-                )
-                logger.debug("Diarize complete")
+                prog_disp("Detecting speakers...", 0.60, is_gui, progress=progress)
+                
+                # NEW: Use VAD instead of PyAnnote for faster speaker detection
+                if diarization_model == "disable" or max_speakers == 1:
+                    # Simple VAD - much faster!
+                    logger.info("Using Simple VAD for speaker detection")
+                    self.result_diarize = copy.deepcopy(self.result)
+                    self.result_diarize["segments"] = vad_speaker_detection(
+                        base_audio_wav if not self.vocals else self.vocals,
+                        self.result["segments"],
+                        max_speakers=max_speakers,
+                        device="auto"  # Will use MPS on macOS
+                    )
+                else:
+                    # Fallback to PyAnnote if explicitly requested
+                    diarize_model_select = diarization_models[diarization_model]
+                    self.result_diarize = diarize_speech(
+                        base_audio_wav if not self.vocals else self.vocals,
+                        self.result,
+                        min_speakers,
+                        max_speakers,
+                        YOUR_HF_TOKEN,
+                        diarize_model_select,
+                    )
+                logger.debug("Speaker detection complete")
             self.result_source_lang = copy.deepcopy(self.result_diarize)
 
             if not self.task_in_cache("translate", [
@@ -802,13 +832,40 @@ class SoniTranslate(SoniTrCache):
                     if self.align_language
                     else SOURCE_LANGUAGE
                 )
-                self.result_diarize["segments"] = translate_text(
-                    self.result_diarize["segments"],
-                    TRANSLATE_AUDIO_TO,
-                    translate_process,
-                    chunk_size=1800,
-                    source=lang_source,
-                )
+                
+                # NEW: Use Qwen2.5 local LLM with context-aware translation
+                if translate_process == "local_qwen" or translate_process.startswith("local"):
+                    logger.info("Using Qwen2.5 local LLM translation")
+                    
+                    # Detect video type for context
+                    video_type = detect_video_type_simple(self.result_diarize["segments"])
+                    logger.info(f"Detected video type: {video_type.value}")
+                    
+                    # Create translation context
+                    context = TranslationContext(
+                        video_type=video_type,
+                        tone="neutral"
+                    )
+                    
+                    # Translate with Qwen
+                    # Handle both "Hindi (hi)" format (target_language) and "hi" format (TRANSLATE_AUDIO_TO)
+                    target_lang_code = TRANSLATE_AUDIO_TO  # Already just the code like "hi"
+                    self.result_diarize["segments"] = translate_with_qwen(
+                        self.result_diarize["segments"],
+                        target_lang=target_lang_code,
+                        source_lang=lang_source,
+                        context=context,
+                        device="auto"  # Will use MPS on macOS
+                    )
+                else:
+                    # Fallback to original translation methods
+                    self.result_diarize["segments"] = translate_text(
+                        self.result_diarize["segments"],
+                        TRANSLATE_AUDIO_TO,
+                        translate_process,
+                        chunk_size=1800,
+                        source=lang_source,
+                    )
                 logger.debug("Translation complete")
                 logger.debug(self.result_diarize)
 
@@ -935,23 +992,34 @@ class SoniTranslate(SoniTrCache):
 
         if not self.task_in_cache("tts", [
             TRANSLATE_AUDIO_TO,
-            tts_voice00,
-            tts_voice01,
-            tts_voice02,
-            tts_voice03,
-            tts_voice04,
-            tts_voice05,
-            tts_voice06,
-            tts_voice07,
-            tts_voice08,
-            tts_voice09,
-            tts_voice10,
-            tts_voice11,
-            dereverb_automatic_xtts
+            tts_voice00,  # Primary TTS voice
+            voice_imitation,
+            voice_imitation_max_segments,
+            voice_imitation_vocals_dereverb,
+            dereverb_automatic_xtts,
+            acceleration_rate_regulation,
+            max_accelerate_audio,
+            max(min_speakers, max_speakers),
         ], {
-            "sub_file": self.sub_file
+            "result_diarize": self.result_diarize
         }):
-            prog_disp("Text to speech...", 0.80, is_gui, progress=progress)
+            prog_disp("Creating audio segments...", 0.80, is_gui, progress=progress)
+            
+            # NEW: Auto-extract voice samples for XTTS when using VAD
+            speaker_voice_samples = None
+            if max_speakers > 0 and (diarization_model == "disable" or max_speakers == 1):
+                # VAD was used - extract voice samples automatically
+                try:
+                    logger.info("Extracting voice samples for each speaker...")
+                    speaker_voice_samples = create_speaker_voice_samples(
+                        self.result_diarize["segments"],
+                        base_audio_wav if not self.vocals else self.vocals,
+                    )
+                    logger.info(f"Extracted {len(speaker_voice_samples)} speaker voice samples")
+                except Exception as e:
+                    logger.warning(f"Voice sample extraction failed: {e}, using default TTS")
+                    speaker_voice_samples = None
+            
             self.valid_speakers = audio_segmentation_to_voice(
                 self.result_diarize,
                 TRANSLATE_AUDIO_TO,
@@ -1522,11 +1590,12 @@ def create_gui(theme, logs_in_gui=False):
                         visible=False,
                     )
                     max_speakers = gr.Slider(
-                        1,
-                        MAX_TTS,
-                        value=2,
+                        minimum=0,  # NEW: 0 = auto-detect!
+                        maximum=12,
+                        value=1,
                         step=1,
-                        label=lg_conf["max_sk"],
+                        label=lg_conf["num_speakers"],
+                        info="Set to 0 for automatic speaker detection! 🎤 Or manually set 1-12",
                     )
                     gr.Markdown(lg_conf["tts_select"])
 
