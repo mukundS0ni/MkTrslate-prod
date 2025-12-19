@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Test API for MkTrslate - Convert video to Hindi with Auto VAD + XTTS v2
+Using Qwen 3B with time-aware translation to prevent audio overlap
 """
 
 import sys
@@ -22,7 +23,7 @@ torch.load = _patched_torch_load
 print("[INFO] Patched torch.load for PyTorch 2.6+ compatibility")
 
 print("=" * 60)
-print("🎬 MkTrslate Test - English to Hindi (Auto VAD + XTTS v2)")
+print("🎬 MkTrslate Test - Hindi (Qwen 3B + XTTS v2)")
 print("=" * 60)
 
 # Import after patching
@@ -38,7 +39,7 @@ VIDEO_FILE = "/Users/mukundsoni/Downloads/Ani.mp4"
 print(f"\n📹 Input: {VIDEO_FILE}")
 print("🎯 Target: Hindi (hi)")
 print("🎤 Whisper: medium")
-print("🔊 Translation: local_qwen (offline)")
+print("🔊 Translation: Qwen 3B (time-aware, concise)")
 print("🎙️ TTS: XTTS v2 (voice cloning)")
 print("👥 Speaker Detection: Auto VAD")
 print("\n" + "=" * 60)
@@ -50,13 +51,14 @@ try:
         media_file=VIDEO_FILE,
         transcriber_model="medium",
         target_language="Hindi (hi)",
-        translate_process="local_qwen",
+        translate_process="local_qwen",  # Using upgraded Qwen 3B
         max_speakers=0,  # Auto VAD speaker detection
         min_speakers=1,
         diarization_model="disable",
         output_type="video (mp4)",
-        # XTTS v2 for voice cloning
+        # XTTS v2 for voice cloning for BOTH speakers
         tts_voice00="_XTTS_/AUTOMATIC.wav",
+        tts_voice01="_XTTS_/AUTOMATIC.wav",
         voice_imitation=False,
         is_gui=False
     )

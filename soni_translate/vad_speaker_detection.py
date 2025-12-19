@@ -109,13 +109,14 @@ def vad_speaker_detection(
     return segments
 
 
-def auto_detect_speaker_count(segments: List[Dict], max_detect: int = 4) -> int:
+def auto_detect_speaker_count(segments: List[Dict], max_detect: int = 20) -> int:
     """
-    Automatically detect the number of speakers based on silence patterns
+    Automatically detect the number of speakers based on silence patterns and segment characteristics.
+    Improved heuristics to detect 3+ speakers.
     
     Args:
         segments: Whisper segments with timestamps
-        max_detect: Maximum speakers to detect (default: 4)
+        max_detect: Maximum speakers to detect (default: 6)
         
     Returns:
         Estimated number of speakers (1-max_detect)
@@ -133,38 +134,74 @@ def auto_detect_speaker_count(segments: List[Dict], max_detect: int = 4) -> int:
     if not silences:
         return 1
     
-    # Count pauses that indicate speaker changes
-    # Short pauses (0.3-1.5s) often indicate turn-taking in dialogue
-    short_pauses = sum(1 for s in silences if 0.3 < s < 1.5)
-    # Longer pauses might indicate scene changes
-    long_pauses = sum(1 for s in silences if s >= 1.5)
+    # Get segment durations
+    segment_durations = [s["end"] - s["start"] for s in segments]
+    
+    # Calculate statistics
+    import numpy as np
+    mean_silence = np.mean(silences)
+    std_silence = np.std(silences)
+    
+    mean_segment = np.mean(segment_durations)
+    std_segment = np.std(segment_durations)
+    
+    # Count different types of pauses
+    very_short_pauses = sum(1 for s in silences if 0.1 < s < 0.4)  # Quick responses
+    short_pauses = sum(1 for s in silences if 0.4 <= s < 1.5)      # Normal turn-taking
+    medium_pauses = sum(1 for s in silences if 1.5 <= s < 3.0)     # Topic shifts
+    long_pauses = sum(1 for s in silences if s >= 3.0)             # Scene changes
     
     total_duration = segments[-1]["end"] - segments[0]["start"]
+    segment_count = len(segments)
     
-    # Calculate rate of turn-taking style pauses
-    if total_duration > 0:
-        short_pause_rate = short_pauses / (total_duration / 60)  # per minute
-    else:
-        short_pause_rate = 0
+    # Calculate rates
+    segments_per_minute = (segment_count / total_duration) * 60 if total_duration > 0 else 0
+    pause_variety = len(set(round(s, 1) for s in silences))  # Diversity of pause lengths
     
-    logger.debug(f"Short pauses: {short_pauses}, Long pauses: {long_pauses}")
-    logger.debug(f"Short pause rate: {short_pause_rate:.1f}/min")
+    logger.debug(f"Segments: {segment_count}, Duration: {total_duration:.1f}s")
+    logger.debug(f"Very short pauses: {very_short_pauses}, Short: {short_pauses}, Medium: {medium_pauses}, Long: {long_pauses}")
+    logger.debug(f"Segments/min: {segments_per_minute:.1f}, Pause variety: {pause_variety}")
+    logger.debug(f"Mean silence: {mean_silence:.2f}s, Std: {std_silence:.2f}s")
     
-    # Improved heuristics for dialogue detection
-    # If there are many short pauses, it's likely a dialogue
-    if short_pause_rate >= 3 or short_pauses >= 5:
-        estimated = 2  # Dialogue between 2 people
-    elif long_pauses >= 3 and short_pauses >= 2:
-        estimated = 2  # Also likely dialogue
-    elif short_pause_rate >= 1 or long_pauses >= 2:
-        estimated = 2  # Possibly 2 speakers
-    else:
-        estimated = 1  # Likely monologue
+    # Heuristics for speaker count estimation
+    estimated = 1
+    
+    # High segment count with varied pauses suggests multiple speakers
+    if segment_count >= 25:
+        # Many segments with high pause variety suggests 3+ speakers
+        if pause_variety >= 8 and (short_pauses + medium_pauses) >= 10:
+            estimated = 3
+        elif pause_variety >= 5 or short_pauses >= 8:
+            estimated = 2
+    elif segment_count >= 15:
+        # Moderate segment count
+        if pause_variety >= 6 and medium_pauses >= 3:
+            estimated = 3
+        elif short_pauses >= 5 or (short_pauses + medium_pauses) >= 6:
+            estimated = 2
+    elif segment_count >= 8:
+        # Fewer segments
+        if short_pauses >= 3 or medium_pauses >= 2:
+            estimated = 2
+    
+    # High standard deviation in segment lengths suggests different speaking styles (multiple speakers)
+    if std_segment > mean_segment * 0.6 and segment_count >= 15:
+        estimated = max(estimated, 2)
+        if std_segment > mean_segment * 0.8 and pause_variety >= 5:
+            estimated = max(estimated, 3)
+    
+    # Many medium/long pauses might indicate group discussion with multiple speakers
+    if long_pauses >= 2 and medium_pauses >= 3 and segment_count >= 20:
+        estimated = max(estimated, 3)
+    
+    # High segments per minute with varied pauses suggests lively multi-person discussion
+    if segments_per_minute >= 15 and pause_variety >= 6:
+        estimated = max(estimated, 3)
     
     # Cap at max_detect
     estimated = min(estimated, max_detect)
     
-    logger.debug(f"Estimated speakers: {estimated}")
+    logger.info(f"🎤 Auto-detected {estimated} speaker(s)")
     
     return estimated
 

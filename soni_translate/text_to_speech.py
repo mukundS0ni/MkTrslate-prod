@@ -525,59 +525,114 @@ def create_new_files_for_vc(
     segments_base,
     dereverb_automatic=True
 ):
-    # before function delete automatic delete_previous_automatic
-    output_dir = os.path.join(".", "clean_song_output")  # remove content
+    """
+    Create voice sample WAV files for each speaker by concatenating ALL their segments.
+    This gives XTTS v2 more audio to learn the speaker's voice characteristics.
+    """
+    import numpy as np
+    import soundfile as sf
+    
+    # Clean output directory
+    output_dir = os.path.join(".", "clean_song_output")
     remove_directory_contents(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # Load the full audio
+    try:
+        audio_data, sample_rate = sf.read("audio.wav")
+        if len(audio_data.shape) > 1:
+            audio_data = audio_data.mean(axis=1)  # Convert to mono
+    except Exception as e:
+        logger.error(f"Failed to load audio.wav: {e}")
+        return
 
     for speaker in speakers_coqui:
+        # Get all segments for this speaker
         filtered_speaker = [
-            segment
-            for segment in segments_base
+            segment for segment in segments_base
             if segment["speaker"] == speaker
         ]
-        if len(filtered_speaker) > 4:
-            filtered_speaker = filtered_speaker[1:]
-        if filtered_speaker[0]["tts_name"] == "_XTTS_/AUTOMATIC.wav":
-            name_automatic_wav = f"AUTOMATIC_{speaker}"
-            if os.path.exists(f"_XTTS_/{name_automatic_wav}.wav"):
-                logger.info(f"WAV automatic {speaker} exists")
-                # path_wav = path_automatic_wav
-                pass
-            else:
-                # create wav
-                wav_ok = False
-                for seg in filtered_speaker:
-                    duration = float(seg["end"]) - float(seg["start"])
-                    if duration > 7.0 and duration < 12.0:
-                        logger.info(
-                            f'Processing segment: {seg["start"]}, {seg["end"]}, {seg["speaker"]}, {duration}, {seg["text"]}'
-                        )
-                        create_wav_file_vc(
-                            sample_name=name_automatic_wav,
-                            audio_wav="audio.wav",
-                            start=(float(seg["start"]) + 1.0),
-                            end=(float(seg["end"]) - 1.0),
-                            get_vocals_dereverb=dereverb_automatic,
-                        )
-                        wav_ok = True
-                        break
-
-                if not wav_ok:
-                    logger.info("Taking the first segment")
-                    seg = filtered_speaker[0]
-                    logger.info(
-                        f'Processing segment: {seg["start"]}, {seg["end"]}, {seg["speaker"]}, {seg["text"]}'
-                    )
-                    max_duration = float(seg["end"]) - float(seg["start"])
-                    max_duration = max(2.0, min(max_duration, 9.0))
-
-                    create_wav_file_vc(
-                        sample_name=name_automatic_wav,
-                        audio_wav="audio.wav",
-                        start=(float(seg["start"])),
-                        end=(float(seg["start"]) + max_duration),
-                        get_vocals_dereverb=dereverb_automatic,
-                    )
+        
+        if not filtered_speaker:
+            continue
+            
+        if filtered_speaker[0]["tts_name"] != "_XTTS_/AUTOMATIC.wav":
+            continue
+            
+        name_automatic_wav = f"AUTOMATIC_{speaker}"
+        output_path = f"_XTTS_/{name_automatic_wav}.wav"
+        
+        if os.path.exists(output_path):
+            logger.info(f"WAV automatic {speaker} exists")
+            continue
+        
+        # Concatenate ALL audio segments for this speaker
+        logger.info(f"Concatenating {len(filtered_speaker)} segments for {speaker}...")
+        
+        all_speaker_audio = []
+        total_duration = 0
+        max_duration = 30.0  # Cap at 30 seconds for XTTS (recommended 6-30 sec)
+        
+        for seg in filtered_speaker:
+            start_time = float(seg["start"])
+            end_time = float(seg["end"])
+            duration = end_time - start_time
+            
+            # Skip very short segments
+            if duration < 0.5:
+                continue
+                
+            # Check if we've collected enough
+            if total_duration >= max_duration:
+                break
+            
+            # Extract audio for this segment
+            start_sample = int(start_time * sample_rate)
+            end_sample = int(end_time * sample_rate)
+            
+            if start_sample < len(audio_data) and end_sample <= len(audio_data):
+                segment_audio = audio_data[start_sample:end_sample]
+                all_speaker_audio.append(segment_audio)
+                total_duration += duration
+                logger.debug(f"Added segment {start_time:.1f}-{end_time:.1f}s ({duration:.1f}s)")
+        
+        if not all_speaker_audio:
+            logger.warning(f"No valid audio segments for {speaker}")
+            continue
+        
+        # Concatenate all segments
+        combined_audio = np.concatenate(all_speaker_audio)
+        
+        logger.info(f"Created {total_duration:.1f}s voice sample for {speaker}")
+        
+        # Save temporary combined file
+        temp_combined = os.path.join(output_dir, f"{name_automatic_wav}_combined.wav")
+        sf.write(temp_combined, combined_audio, sample_rate)
+        
+        # Process through dereverb and vocal isolation for cleaner sample
+        try:
+            from .mdx_net import process_uvr_task
+            _, _, _, _, processed_audio = process_uvr_task(
+                orig_song_path=temp_combined,
+                main_vocals=True,
+                dereverb=dereverb_automatic,
+            )
+            # Convert to XTTS-compatible format
+            final_sample = convert_to_xtts_good_sample(processed_audio)
+        except Exception as e:
+            logger.warning(f"Audio processing failed: {e}, using raw audio")
+            final_sample = convert_to_xtts_good_sample(temp_combined)
+        
+        # Move to final location
+        sample_name = f"{name_automatic_wav}.wav"
+        sample_rename = rename_file(final_sample, sample_name)
+        copy_files(sample_rename, "_XTTS_")
+        
+        final_path = os.path.join("_XTTS_", sample_name)
+        if os.path.exists(final_path):
+            logger.info(f"✓ Created voice sample: {final_path}")
+        else:
+            logger.error(f"Failed to create voice sample: {final_path}")
 
 
 def segments_coqui_tts(
@@ -638,9 +693,15 @@ def segments_coqui_tts(
         dereverb_automatic,
     )
 
-    # Init TTS
+    # Init TTS - XTTS may not fully support MPS, use CPU for best quality
     device = os.environ.get("SONITR_DEVICE")
+    if device == "mps":
+        device = "cpu"  # XTTS works best on CPU for macOS
+        logger.info("XTTS: Using CPU for best audio quality (MPS not fully supported)")
+    
+    logger.info(f"Loading XTTS v2 model on {device}...")
     model = TTS(model_id_coqui).to(device)
+    logger.info("XTTS v2 model loaded successfully")
     sampling_rate = 24000
 
     # filtered_segments = filtered_coqui_segments['segments']
@@ -656,14 +717,29 @@ def segments_coqui_tts(
         if tts_name == "_XTTS_/AUTOMATIC.wav":
             tts_name = f"_XTTS_/AUTOMATIC_{speaker}.wav"
 
+        # EDGE CASE: Validate voice sample file exists and has minimum duration
+        voice_sample_valid = False
+        if os.path.exists(tts_name):
+            try:
+                sample_duration = librosa.get_duration(filename=tts_name)
+                if sample_duration >= 1.0:  # Minimum 1 second for XTTS
+                    voice_sample_valid = True
+                else:
+                    logger.warning(f"Voice sample too short ({sample_duration:.1f}s): {tts_name}")
+            except Exception as e:
+                logger.warning(f"Cannot read voice sample {tts_name}: {e}")
+        else:
+            logger.warning(f"Voice sample not found: {tts_name}")
+        
         # make the tts audio
         filename = f"audio/{start}.ogg"
         logger.info(f"{text} >> {filename}")
         try:
-            # Infer
-            wav = model.tts(
-                text=text, speaker_wav=tts_name, language=TRANSLATE_AUDIO_TO
-            )
+            if voice_sample_valid:
+                # Infer with voice cloning
+                wav = model.tts(
+                    text=text, speaker_wav=tts_name, language=TRANSLATE_AUDIO_TO
+                )
             data_tts = pad_array(
                 wav,
                 sampling_rate,
@@ -989,7 +1065,7 @@ def audio_segmentation_to_voice(
 
     remove_directory_contents("audio")
 
-    # Mapping speakers to voice variables
+    # Base mapping for first 12 speakers (for manual override compatibility)
     speaker_to_voice = {
         "SPEAKER_00": tts_voice00,
         "SPEAKER_01": tts_voice01,
@@ -1004,6 +1080,32 @@ def audio_segmentation_to_voice(
         "SPEAKER_10": tts_voice10,
         "SPEAKER_11": tts_voice11,
     }
+    
+    # DYNAMIC: Find all unique speakers in segments and add them if not in mapping
+    all_speakers = set()
+    for segment in result_diarize["segments"]:
+        if "speaker" in segment:
+            all_speakers.add(segment["speaker"])
+    
+    # Add any speakers beyond SPEAKER_11 to the mapping
+    for speaker_id in all_speakers:
+        if speaker_id not in speaker_to_voice:
+            speaker_to_voice[speaker_id] = ""  # Will be auto-filled below if XTTS mode
+            logger.info(f"Added dynamic speaker: {speaker_id}")
+    
+    # AUTO-FILL: If primary voice uses XTTS, override ALL speakers to use XTTS
+    # This ensures all detected speakers get voice cloning automatically
+    is_xtts_mode = tts_voice00.startswith("_XTTS_/") or tts_voice00.endswith((".wav", ".mp3", ".ogg"))
+    pattern_coqui_check = re.compile(r".+\.(wav|mp3|ogg|m4a)$")
+    
+    if is_xtts_mode:
+        for speaker_id in speaker_to_voice:
+            voice = speaker_to_voice[speaker_id]
+            # Override if not already an XTTS/audio file voice
+            if not voice or not pattern_coqui_check.match(voice):
+                # Auto-assign XTTS with automatic voice extraction
+                speaker_to_voice[speaker_id] = "_XTTS_/AUTOMATIC.wav"
+                logger.info(f"Auto-assigned XTTS to {speaker_id} (was: {voice})")
 
     # Assign 'SPEAKER_00' to segments without a 'speaker' key
     for segment in result_diarize["segments"]:
@@ -1013,8 +1115,8 @@ def audio_segmentation_to_voice(
                 "NO SPEAKER DETECT IN SEGMENT: First TTS will be used in the"
                 f" segment time {segment['start'], segment['text']}"
             )
-        # Assign the TTS name
-        segment["tts_name"] = speaker_to_voice[segment["speaker"]]
+        # Assign the TTS name (now guaranteed to exist in mapping)
+        segment["tts_name"] = speaker_to_voice.get(segment["speaker"], "_XTTS_/AUTOMATIC.wav")
 
     # Find TTS method
     pattern_edge = re.compile(r".*-(Male|Female)$")
@@ -1127,10 +1229,10 @@ def accelerate_segments(
         duration_true = end - start
         duration_tts = librosa.get_duration(filename=filename)
 
-        # Accelerate percentage
+        # Accelerate percentage (how much to speed up)
         acc_percentage = duration_tts / duration_true
 
-        # Smoth
+        # Smoth - try to use available gap before next segment
         if acceleration_rate_regulation and acc_percentage >= 1.3:
             try:
                 next_segment = result_diarize["segments"][
@@ -1158,15 +1260,34 @@ def accelerate_segments(
             except Exception as error:
                 logger.error(str(error))
 
+        # FORCE FIT: If audio would overlap next segment, MUST speed up
+        # Check if there's a next segment and calculate max allowed duration
+        try:
+            if i < max_count_segments_idx:
+                next_start = result_diarize["segments"][i + 1]["start"]
+                max_allowed_duration = next_start - start - 0.1  # 100ms gap
+                
+                if duration_tts > max_allowed_duration and max_allowed_duration > 0.5:
+                    # Force speed up to fit
+                    required_acc = duration_tts / max_allowed_duration
+                    if required_acc > acc_percentage:
+                        logger.debug(f"FORCE FIT: {acc_percentage:.2f} -> {required_acc:.2f}")
+                        acc_percentage = required_acc
+        except Exception as error:
+            logger.debug(f"Force fit check error: {error}")
+
+        # Apply max acceleration limit, but allow higher if MUST fit
         if acc_percentage > max_accelerate_audio:
-            acc_percentage = max_accelerate_audio
-        elif acc_percentage <= 1.15 and acc_percentage >= 0.8:
+            # Allow up to 2.5x to prevent overlap, even if max_accelerate_audio is lower
+            acc_percentage = min(acc_percentage, max(max_accelerate_audio, 2.5))
+        
+        if acc_percentage <= 1.15 and acc_percentage >= 0.8:
             acc_percentage = 1.0
         elif acc_percentage <= 0.79:
             acc_percentage = 0.8
 
         # Round
-        acc_percentage = round(acc_percentage + 0.0, 1)
+        acc_percentage = round(acc_percentage + 0.0, 2)  # More precision
 
         # Format read if need
         if speaker in speakers_edge:
@@ -1178,8 +1299,17 @@ def accelerate_segments(
         if acc_percentage == 1.0 and info_enc == "OGG":
             copy_files(filename, f"{folder_output}{os.sep}audio")
         else:
+            # Handle atempo limits (0.5 to 2.0 per filter)
+            if acc_percentage > 2.0:
+                # Chain atempo filters for higher speeds
+                tempo1 = min(acc_percentage, 2.0)
+                tempo2 = acc_percentage / tempo1
+                atempo_filter = f"atempo={tempo1},atempo={tempo2}"
+            else:
+                atempo_filter = f"atempo={acc_percentage}"
+            
             os.system(
-                f"ffmpeg -y -loglevel panic -i {filename} -filter:a atempo={acc_percentage} {folder_output}/{filename}"
+                f'ffmpeg -y -loglevel panic -i {filename} -filter:a "{atempo_filter}" {folder_output}/{filename}'
             )
 
         if logger.isEnabledFor(logging.DEBUG):
